@@ -1,0 +1,8 @@
+[project]
+name = "ragassist"
+version = "0.1.0"
+description = "Rag Assist offline RAG MVP"
+requires-python = ">=3.9"
+
+[tool.black]
+line-length = 100
