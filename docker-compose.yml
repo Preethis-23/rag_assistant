@@ -1,0 +1,45 @@
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ragassist-ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    restart: unless-stopped
+
+  ragassist-api:
+    build: .
+    container_name: ragassist-api
+    ports:
+      - "8000:8000"
+    environment:
+      - RAGASSIST_APP_DIR=/app/.ragassist
+      - RAGASSIST_OLLAMA_URL=http://ollama:11434
+      - RAGASSIST_OLLAMA_MODEL=qwen2.5:3b
+      - RAGASSIST_EMBED_MODEL=/app/.ragassist/models/bge-small-en-v1.5
+    volumes:
+      - ./.ragassist:/app/.ragassist
+    depends_on:
+      - ollama
+    restart: unless-stopped
+
+  ragassist-ui:
+    build: .
+    container_name: ragassist-ui
+    command: ["streamlit", "run", "app/streamlit_app.py", "--server.port=8501", "--server.address=0.0.0.0"]
+    ports:
+      - "8501:8501"
+    environment:
+      - RAGASSIST_APP_DIR=/app/.ragassist
+      - RAGASSIST_OLLAMA_URL=http://ollama:11434
+      - RAGASSIST_OLLAMA_MODEL=qwen2.5:3b
+      - RAGASSIST_EMBED_MODEL=/app/.ragassist/models/bge-small-en-v1.5
+    volumes:
+      - ./.ragassist:/app/.ragassist
+    depends_on:
+      - ragassist-api
+    restart: unless-stopped
+
+volumes:
+  ollama_data:

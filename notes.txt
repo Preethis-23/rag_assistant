@@ -1,0 +1,32 @@
+1. User uploads document
+↓
+2. Document parsing happens
+   pypdf / python-docx / TXT reader extracts raw text
+↓
+3. Text is split into chunks
+↓
+4. sentence-transformers loads BAAI/bge-small-en-v1.5
+↓
+5. Each chunk is converted into embeddings
+↓
+6. Embeddings are stored
+↓
+7. User asks question
+↓
+8. Question is also converted into embedding using same BGE model
+↓
+9. Cosine similarity is calculated using NumPy
+↓
+10. BM25 keyword score is calculated using rank-bm25
+↓
+11. Hybrid score is calculated
+↓
+12. Top chunks are selected
+↓
+13. Prompt is built with selected chunks + question
+↓
+14. llama-cpp-python sends prompt to GGUF model
+↓
+15. GGUF model generates output tokens
+↓
+16. Final answer is shown in Streamlit

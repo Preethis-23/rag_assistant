@@ -1,0 +1,11 @@
+.venv/
+.git/
+.ragassist/
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.err
+*.pid
+.pytest_cache/
+ragassist.egg-info/

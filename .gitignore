@@ -4,3 +4,8 @@ __pycache__/
 .env
 .streamlit/secrets.toml
 .ragassist/
+ragassist.egg-info/
+.pytest_cache/
+*.log
+*.err
+*.pid

@@ -10,6 +10,7 @@ class Chunk:
     source_path: str
     page_hint: str | None
     text: str
+    chunk_index: int = 0  # position within the document for ordering
 
 
 @dataclass(frozen=True)
@@ -31,5 +32,4 @@ class Answer:
     llm_completion_tokens: int | None = None
     llm_total_tokens: int | None = None
     llm_tokens_per_second: float | None = None
-    llm_gpu_layers: int | None = None
-    llm_gpu_offload_supported: bool | None = None
+    ollama_model: str | None = None

@@ -1,8 +1,19 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "ragassist"
 version = "0.1.0"
 description = "Rag Assist offline RAG MVP"
 requires-python = ">=3.9"
 
+[tool.setuptools.packages.find]
+include = ["ragassist*"]
+
 [tool.black]
 line-length = 100
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, datetime
+from pathlib import Path
 import re
 import time
 
@@ -9,33 +11,52 @@ from sentence_transformers import SentenceTransformer
 
 from ragassist.index import LocalIndex
 from ragassist.learning import LocalLearner
-from ragassist.llm import LocalLlm
+from ragassist.llm import OllamaLlm
+from ragassist.profiler import load_model_profile
 from ragassist.config import get_settings
 from ragassist.types import Answer, Chunk
 
 
-SYSTEM_PROMPT = (
-    "You are Rag Assist, an offline enterprise assistant. "
-    "You must answer STRICTLY from the provided SOURCES. "
-    "If the answer is not explicitly contained in the SOURCES, you MUST output exactly: 'Not mentioned in the document.' "
-    "For age questions, if a date of birth is not explicitly in the SOURCES, output exactly: 'Age not mentioned'. "
-    "Be concise and do not include file paths or internal metadata in your final answer."
-)
+# ---------------------------------------------------------------------------
+# System prompt
+# ---------------------------------------------------------------------------
 
+SYSTEM_PROMPT = (
+    "You are Rag Assist, a precise offline document assistant.\n"
+    "Rules you MUST follow:\n"
+    "1. Answer ONLY using information from the SOURCES below.\n"
+    "2. Read ALL sources carefully before answering. Information may appear anywhere.\n"
+    "3. If asked to list items (projects, certifications, skills, etc.), extract ALL matching items from ALL sources.\n"
+    "4. Only say 'Not mentioned in the document.' if you truly cannot find ANY relevant information in ANY source.\n"
+    "5. For age questions: if a date of birth is not in the SOURCES, output exactly: 'Age not mentioned'\n"
+    "6. Be concise. Do NOT mention file paths, chunk IDs, or source metadata.\n"
+    "7. Do NOT fabricate or guess beyond what is stated.\n"
+)
 
 NOT_MENTIONED = "Not mentioned in the document."
 AGE_NOT_MENTIONED = "Age not mentioned"
 
+# Hybrid retrieval blend: 0.65 semantic + 0.35 BM25 keyword
+_HYBRID_ALPHA = 0.65
+
+
+# ---------------------------------------------------------------------------
+# Question classification (fast, regex-based)
+# ---------------------------------------------------------------------------
 
 def _classify_question(question: str) -> str:
     q = question.strip().lower()
-
-    # Use word-boundary regex to avoid substring bugs (e.g., "age" in "language").
-    if re.search(r"\b(summar(y|ize|ise)|summary)\b", q):
+    if re.search(r"\b(summar(y|ize|ise)|overview|brief)\b", q):
         return "summary"
     if re.search(r"\b(age|aged)\b", q) or re.search(r"\bhow\s+old\b", q):
         return "age"
-    if re.search(r"\b(name)\b", q):
+    # Compare must be checked before table so vertical layout is used
+    if re.search(r"\b(compar(e|ing|ison)|differ(ence|ent)|vs|versus|side.?by.?side|both)\b", q):
+        return "compare"
+    # Table/classify must be checked before skills so it takes priority
+    if re.search(r"\b(table|tabular|classify|classification|format|structured|list\s+all|list\s+the)\b", q):
+        return "table"
+    if re.search(r"\bname\b", q):
         return "name"
     if re.search(r"\b(location|address|city|place|where)\b", q):
         return "place"
@@ -43,6 +64,10 @@ def _classify_question(question: str) -> str:
         return "skills"
     return "other"
 
+
+# ---------------------------------------------------------------------------
+# Deterministic extractors (no LLM needed — fast path)
+# ---------------------------------------------------------------------------
 
 def _compute_age_years(dob: date, today: date | None = None) -> int:
     today = today or date.today()
@@ -52,43 +77,12 @@ def _compute_age_years(dob: date, today: date | None = None) -> int:
     return max(years, 0)
 
 
-def _normalize_answer_text(text: str, *, max_lines: int = 10) -> str:
-    t = (text or "").strip()
-    if not t:
-        return t
-    
-    # Remove filler/meta lines (user asked to avoid citations/paths/sources in output).
-    lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
-    lines = [
-        ln
-        for ln in lines
-        if not re.search(r"\b(source|sources|provided\s+in\s+the\s+source)\b", ln, re.IGNORECASE)
-    ]
-    
-    if not lines:
-        return ""
-        
-    # Join logically
-    out = "\n".join(lines[:max_lines]).strip()
-    return out
-
-
 def _try_parse_date(s: str) -> date | None:
-    raw = s.strip()
-    raw = re.sub(r"\s+", " ", raw)
-    raw = raw.replace(".", "/").replace("-", "-")
-
-    # Common formats seen in resumes.
+    raw = re.sub(r"\s+", " ", s.strip()).replace(".", "/").replace("-", "-")
     fmts = [
-        "%Y-%m-%d",
-        "%d-%m-%Y",
-        "%m-%d-%Y",
-        "%d/%m/%Y",
-        "%m/%d/%Y",
-        "%d %b %Y",
-        "%d %B %Y",
-        "%b %d %Y",
-        "%B %d %Y",
+        "%Y-%m-%d", "%d-%m-%Y", "%m-%d-%Y",
+        "%d/%m/%Y", "%m/%d/%Y",
+        "%d %b %Y", "%d %B %Y", "%b %d %Y", "%B %d %Y",
     ]
     for fmt in fmts:
         try:
@@ -99,7 +93,6 @@ def _try_parse_date(s: str) -> date | None:
 
 
 def _extract_dob(sources: list[Chunk]) -> date | None:
-    # Look for explicit DOB / Date of Birth.
     dob_patterns = [
         re.compile(r"\b(dob|date\s*of\s*birth|birth\s*date|birthdate)\b\s*[:\-]\s*([^\n\r]+)", re.IGNORECASE),
         re.compile(r"\b(dob|date\s*of\s*birth|birth\s*date|birthdate)\b\s+([^\n\r]+)", re.IGNORECASE),
@@ -110,20 +103,21 @@ def _extract_dob(sources: list[Chunk]) -> date | None:
             if not m:
                 continue
             tail = m.group(2)
-            # Extract a date-looking substring.
-            m2 = re.search(r"(\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|[A-Za-z]{3,9}\s+\d{1,2}\s+\d{4})", tail)
-            if not m2:
-                continue
-            d = _try_parse_date(m2.group(1))
-            if d:
-                return d
+            m2 = re.search(
+                r"(\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|[A-Za-z]{3,9}\s+\d{1,2}\s+\d{4})",
+                tail,
+            )
+            if m2:
+                d = _try_parse_date(m2.group(1))
+                if d:
+                    return d
     return None
 
 
 def _extract_name(sources: list[Chunk]) -> str | None:
     patterns = [
-        re.compile(r"\bname\b\s*[:\-]\s*([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,4})"),
-        re.compile(r"\bcandidate\s+name\b\s*[:\-]\s*([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,4})"),
+        re.compile(r"\bname\b\s*[:\-]\s*([A-Z][A-Za-z.'\-]+(?:\s+[A-Z][A-Za-z.'\-]+){0,4})"),
+        re.compile(r"\bcandidate\s+name\b\s*[:\-]\s*([A-Z][A-Za-z.'\-]+(?:\s+[A-Z][A-Za-z.'\-]+){0,4})"),
     ]
     for c in sources:
         for pat in patterns:
@@ -131,38 +125,31 @@ def _extract_name(sources: list[Chunk]) -> str | None:
             if m:
                 return m.group(1).strip()
 
-    # Fallback: first line / leading capitalized group.
     stopwords = {
-        "software",
-        "engineer",
-        "developer",
-        "manager",
-        "consultant",
-        "analyst",
-        "lead",
-        "sr",
-        "jr",
-        "email",
-        "phone",
-        "experience",
-        "education",
-        "skills",
-        "summary",
+        "software", "engineer", "developer", "manager", "consultant",
+        "analyst", "lead", "sr", "jr", "email", "phone", "experience",
+        "education", "skills", "summary",
+    }
+    non_name_starters = {
+        "built", "developed", "created", "designed", "implemented",
+        "improved", "led", "managed", "worked", "experienced",
     }
     for c in sources:
         lines = [ln.strip() for ln in c.text.splitlines() if ln.strip()]
         if not lines:
             continue
         first = lines[0]
-
         parts = [p for p in re.split(r"\s+", first) if p]
-        if 1 < len(parts) <= 4 and len(first) <= 60 and all(re.match(r"^[A-Za-z.'-]+$", p) for p in parts):
+        if 1 < len(parts) <= 4 and len(first) <= 60 and all(re.match(r"^[A-Za-z.'\-]+$", p) for p in parts):
             return first
-
-        m2 = re.match(r"^([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,3})", first)
+        m2 = re.match(r"^([A-Z][A-Za-z.'\-]+(?:\s+[A-Z][A-Za-z.'\-]+){0,3})", first)
         if m2:
             candidate = m2.group(1).strip()
             parts_c = candidate.split()
+            if len(parts_c) < 2:
+                continue
+            if parts_c[0].lower().strip(".,") in non_name_starters:
+                continue
             while parts_c and parts_c[-1].lower().strip(".,") in stopwords:
                 parts_c.pop()
             candidate = " ".join(parts_c).strip()
@@ -172,7 +159,6 @@ def _extract_name(sources: list[Chunk]) -> str | None:
 
 
 def _extract_place(sources: list[Chunk]) -> str | None:
-    # Prefer explicit labels.
     labeled = re.compile(r"\b(location|address)\b\s*[:\-]\s*([^\n\r]+)", re.IGNORECASE)
     for c in sources:
         m = labeled.search(c.text)
@@ -180,8 +166,6 @@ def _extract_place(sources: list[Chunk]) -> str | None:
             place = re.sub(r"\s+", " ", m.group(2)).strip()
             if place:
                 return place[:120]
-
-    # Common: City, ST / City, State.
     city_state = re.compile(r"\b([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)*)\s*,\s*([A-Z]{2}|[A-Z][a-zA-Z]+)\b")
     for c in sources:
         for ln in c.text.splitlines()[:10]:
@@ -194,136 +178,149 @@ def _extract_place(sources: list[Chunk]) -> str | None:
 def _extract_skills(sources: list[Chunk]) -> list[str]:
     skills: list[str] = []
     seen: set[str] = set()
-
-    # Skills: A, B, C
     skills_line = re.compile(r"\bskills\b\s*[:\-]\s*([^\n\r]+)", re.IGNORECASE)
     for c in sources:
         for m in skills_line.finditer(c.text):
-            tail = m.group(1)
-            parts = re.split(r"[,;/\|]", tail)
-            for p in parts:
+            for p in re.split(r"[,;/\|]", m.group(1)):
                 s = re.sub(r"\s+", " ", p).strip()
                 s_norm = s.lower()
-                if len(s) < 2 or len(s) > 40:
-                    continue
-                if s_norm in seen:
-                    continue
-                seen.add(s_norm)
-                skills.append(s)
-
-    # If no labeled line, try to locate a Skills section header and parse next lines.
+                if 2 <= len(s) <= 40 and s_norm not in seen:
+                    seen.add(s_norm)
+                    skills.append(s)
     if not skills:
         for c in sources:
             lines = [ln.rstrip() for ln in c.text.splitlines()]
             for i, ln in enumerate(lines):
                 if re.match(r"^\s*skills\s*$", ln.strip(), re.IGNORECASE):
-                    for ln2 in lines[i + 1 : i + 6]:
+                    for ln2 in lines[i + 1: i + 6]:
                         if not ln2.strip():
                             continue
-                        parts = re.split(r"[,;/\|•·\-]", ln2)
-                        for p in parts:
+                        for p in re.split(r"[,;/\|•·\-]", ln2):
                             s = re.sub(r"\s+", " ", p).strip()
                             s_norm = s.lower()
-                            if len(s) < 2 or len(s) > 40:
-                                continue
-                            if s_norm in seen:
-                                continue
-                            seen.add(s_norm)
-                            skills.append(s)
-
+                            if 2 <= len(s) <= 40 and s_norm not in seen:
+                                seen.add(s_norm)
+                                skills.append(s)
     return skills[:12]
 
+
+# ---------------------------------------------------------------------------
+# Answer normalization
+# ---------------------------------------------------------------------------
+
+def _normalize_answer_text(text: str, *, max_lines: int = 12) -> str:
+    t = (text or "").strip()
+    if not t:
+        return t
+    lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
+    # Only drop lines that are SOLELY a source/citation attribution line with no real content.
+    # Do NOT drop lines that happen to contain the word 'source' inline (e.g. 'Based on the sources, the name is John').
+    filtered = [
+        ln for ln in lines
+        if not re.match(
+            r"^(source[s]?[:\-]|\[s\d\]|from (the )?source[s]?|according to (the )?source[s]?)",
+            ln,
+            re.IGNORECASE,
+        )
+    ]
+    # If filtering removed everything, keep the original lines
+    if not filtered:
+        filtered = lines
+    return "\n".join(filtered[:max_lines]).strip()
+
+
+# ---------------------------------------------------------------------------
+# Fast extractive path (no LLM)
+# ---------------------------------------------------------------------------
+
+def _fast_extract(*, question: str, sources: list[Chunk]) -> Answer | None:
+    q = question.lower()
+
+    # Email
+    if any(k in q for k in ["email", "e-mail", "contact email"]):
+        email_re = re.compile(r"[\w\.\+\-]+@[\w\-]+\.[a-zA-Z]{2,}")
+        for c in sources:
+            m = email_re.search(c.text)
+            if m:
+                return Answer(text=m.group(0), citations=[c], used_context_chars=len(m.group(0)), refusal=False, duration_seconds=0.0)
+
+    # Phone
+    if any(k in q for k in ["phone", "mobile", "contact number", "phone number"]):
+        phone_re = re.compile(r"\+?\d[\d\s\-\(\)]{6,}\d")
+        for c in sources:
+            m = phone_re.search(c.text)
+            if m:
+                return Answer(text=m.group(0), citations=[c], used_context_chars=len(m.group(0)), refusal=False, duration_seconds=0.0)
+
+    # Candidate name (only when explicitly asking for the person's name, not a project/username/etc.)
+    is_person_name_query = (
+        re.search(r"\b(applicant|candidate|person|user)(?:'s)?\s+(?:full\s+)?name\b", q)
+        or re.search(r"\bname\s+of\s+the\s+(applicant|candidate|person)\b", q)
+        or re.search(r"^(?:what\s+is\s+)?(?:the\s+)?(?:full\s+)?name\s*\??$", q.strip())
+    )
+    has_non_person_entity = re.search(
+        r"\b(username|project|app|application|tool|company|school|college|university|certification|skill)\b",
+        q,
+    )
+    if is_person_name_query and not has_non_person_entity:
+        patterns = [
+            re.compile(r"\bname\b\s*[:\-]\s*([A-Z][A-Za-z.'\-]+(?:\s+[A-Z][A-Za-z.'\-]+){0,4})"),
+            re.compile(r"\bcandidate\s+name\b\s*[:\-]\s*([A-Z][A-Za-z.'\-]+(?:\s+[A-Z][A-Za-z.'\-]+){0,4})"),
+        ]
+        for c in sources:
+            for pat in patterns:
+                m = pat.search(c.text)
+                if m:
+                    name = m.group(1).strip()
+                    return Answer(text=name, citations=[c], used_context_chars=min(len(c.text), 2000), refusal=False, duration_seconds=0.0)
+
+        # Fallback: first capitalized line
+        for c in sources:
+            lines = [ln.strip() for ln in c.text.splitlines() if ln.strip()]
+            if not lines:
+                continue
+            first = lines[0]
+            parts = [p for p in re.split(r"\s+", first) if p]
+            if 1 < len(parts) <= 4 and len(first) <= 40 and all(re.match(r"^[A-Za-z.'\-]+$", p) for p in parts):
+                return Answer(text=first, citations=[c], used_context_chars=min(len(c.text), 2000), refusal=False, duration_seconds=0.0)
+
+    return None
+
+
+# ---------------------------------------------------------------------------
+# RAG Engine
+# ---------------------------------------------------------------------------
 
 @dataclass
 class RagEngine:
     embedder: SentenceTransformer
     index: LocalIndex
-    llm: LocalLlm | None
+    llm: OllamaLlm | None
     learner: LocalLearner
 
-    def _fast_extract(self, *, question: str, sources: list[Chunk]) -> Answer | None:
-        """Fast, heuristic-based extractors for common factoid QA (name, email, phone) and short info."""
-        q = question.lower()
+    def _prepare_query(
+        self,
+        *,
+        question: str,
+    ) -> Answer | tuple[str, int, list[Chunk], int]:
+        """Run retrieval + fast-path extraction; return Answer or (user_prompt, max_tokens, used_sources, used_chars)."""
+        s = get_settings()
+        active_model = self.llm.cfg.model if self.llm else None
+        profile = load_model_profile(s.app_dir, active_model)
+        rerank_top_k = profile.rerank_top_k if profile else s.rerank_top_k
+        max_context_chars = profile.max_context_chars if profile else s.max_context_chars
+        base_max_tokens = profile.llm_max_tokens if profile else s.llm_max_tokens
 
-        # Email
-        if any(k in q for k in ["email", "e-mail", "contact email"]):
-            email_re = re.compile(r"[\w\.-]+@[\w\.-]+\.[a-zA-Z]{2,}")
-            for c in sources:
-                m = email_re.search(c.text)
-                if m:
-                    return Answer(text=m.group(0), citations=[], used_context_chars=len(m.group(0)), refusal=False, duration_seconds=0.0)
+        # -- Retrieve: more candidates, then re-rank down to rerank_top_k --
+        alpha = self.learner.weights.alpha if self.learner else _HYBRID_ALPHA
+        retrieved = self.index.search(
+            query=question,
+            embedder=self.embedder,
+            top_k=s.top_k,          # fetch 10 candidates
+            alpha=alpha,            # adaptive semantic + BM25 blend
+        )
 
-        # Phone
-        if any(k in q for k in ["phone", "mobile", "contact number", "phone number"]):
-            phone_re = re.compile(r"\+?\d[\d\s\-\(\)]{6,}\d")
-            for c in sources:
-                m = phone_re.search(c.text)
-                if m:
-                    return Answer(text=m.group(0), citations=[], used_context_chars=len(m.group(0)), refusal=False, duration_seconds=0.0)
-
-        # Name (resume-ish)
-        if any(k in q for k in ["applicant", "candidate", "resume", "cv"]) and "name" in q:
-            # 1) Try explicit patterns.
-            patterns = [
-                re.compile(r"\bname\b\s*[:\-]\s*([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,4})"),
-                re.compile(r"\bcandidate\s+name\b\s*[:\-]\s*([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,4})"),
-            ]
-            for c in sources:
-                for pat in patterns:
-                    m = pat.search(c.text)
-                    if m:
-                        name = m.group(1).strip()
-                        return Answer(text=f"{name}", citations=[], used_context_chars=min(len(c.text), 2000), refusal=False, duration_seconds=0.0)
-
-            # 2) Fallback: first line that looks like a name.
-            for c in sources:
-                lines = [ln.strip() for ln in c.text.splitlines() if ln.strip()]
-                if not lines:
-                    continue
-                first = lines[0]
-                parts = [p for p in re.split(r"\s+", first) if p]
-                if 1 < len(parts) <= 4 and len(first) <= 40 and all(re.match(r"^[A-Za-z.'-]+$", p) for p in parts):
-                    return Answer(text=f"{first}", citations=[], used_context_chars=min(len(c.text), 2000), refusal=False, duration_seconds=0.0)
-                # Fallback: take leading capitalized word groups from the long first line
-                m2 = re.match(r"^([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,3})", first)
-                if m2:
-                    candidate = m2.group(1).strip()
-                    # Trim trailing tokens that look like role/title words
-                    stopwords = {"software", "engineer", "developer", "manager", "consultant", "analyst", "lead", "sr", "jr", "email", "phone", "experience", "education", "skills", "summary"}
-                    parts_c = candidate.split()
-                    while parts_c and parts_c[-1].lower().strip(".,") in stopwords:
-                        parts_c.pop()
-                    candidate = " ".join(parts_c)
-                    return Answer(text=f"{candidate}", citations=[], used_context_chars=min(len(c.text), 2000), refusal=False, duration_seconds=0.0)
-
-        # Short extractive answer: look for sentences that contain query keywords
-        tokens = [t for t in re.findall(r"\w+", q) if len(t) > 2]
-        if tokens:
-            for c in sources:
-                sents = re.split(r"(?<=[.!?])\s+", c.text)
-                for sent in sents:
-                    low = sent.lower()
-                    if all(tok in low for tok in tokens[:3]):
-                        # Return first matching sentence (trimmed to 2 lines max)
-                        out = " ".join(low.strip().split())
-                        if len(out) > 240:
-                            out = out[:237].rstrip() + "..."
-                        return Answer(text=out.capitalize(), citations=[], used_context_chars=len(out), refusal=False, duration_seconds=0.0)
-
-        return None
-
-    def answer(self, *, question: str, chat_history: list[tuple[str, str]] | None = None) -> Answer:
-        # Prefer semantic retrieval (embeddings) over BM25 keyword matching.
-        alpha = 1.0
-        qtype = _classify_question(question)
-
-        retrieved = self.index.search(query=question, embedder=self.embedder, top_k=12, alpha=alpha)
-        # Use a few chunks for better coverage
-        retrieved = retrieved[:6]
-
-        sources: list[Chunk] = [r.chunk for r in retrieved]
-
-        if not sources:
+        if not retrieved:
             return Answer(
                 text="I don't have any indexed documents yet. Please ingest documents first.",
                 citations=[],
@@ -331,122 +328,159 @@ class RagEngine:
                 refusal=True,
             )
 
-        # Fast path: for common factoid questions we can answer directly from sources
-        # without invoking the LLM (significantly reduces latency).
-        fast = self._fast_extract(question=question, sources=sources)
-        if fast is not None:
-            return fast
+        # Re-rank: keep the top rerank_top_k by hybrid score (already sorted)
+        top_results = retrieved[:rerank_top_k]
+        sources: list[Chunk] = [r.chunk for r in top_results]
 
-        # Only special-case age: it requires a deterministic computation from explicit DOB.
-        # All other questions are answered by the LLM using retrieved text.
+        # For small documents (like resumes with < 10 chunks), use ALL chunks
+        # so we don't miss sections like projects or certifications.
+        total_chunks = len(self.index.chunks)
+        if total_chunks <= 10:
+            sources = list(self.index.chunks)
+
+        qtype = _classify_question(question)
+
+        # -- Deterministic fast path for age (needs exact DOB computation) --
         if qtype == "age":
             dob = _extract_dob(sources)
             if dob is None:
                 return Answer(text=AGE_NOT_MENTIONED, citations=[], used_context_chars=0, refusal=True, duration_seconds=0.0)
-            # Deterministic age calc (derived from explicit DOB).
             years = _compute_age_years(dob)
-            return Answer(text=f"{years} years", citations=[], used_context_chars=0, refusal=False, duration_seconds=0.0)
+            return Answer(text=f"{years} years", citations=sources[:1], used_context_chars=0, refusal=False, duration_seconds=0.0)
 
-        # Deterministic extractors for common resume-style questions.
-        if qtype == "name":
-            name = _extract_name(sources)
-            if name:
-                return Answer(text=name, citations=[], used_context_chars=0, refusal=False, duration_seconds=0.0)
-
-        if qtype == "place":
-            place = _extract_place(sources)
-            if place:
-                return Answer(text=place, citations=[], used_context_chars=0, refusal=False, duration_seconds=0.0)
-
-        if qtype == "skills":
-            skills = _extract_skills(sources)
-            if skills:
-                return Answer(text=", ".join(skills), citations=[], used_context_chars=0, refusal=False, duration_seconds=0.0)
+        # -- Fast extractive path (email, phone, candidate name) --
+        fast = _fast_extract(question=question, sources=sources)
+        if fast is not None:
+            return fast
 
         if self.llm is None:
             return Answer(text="LLM not configured.", citations=[], used_context_chars=0, refusal=True, duration_seconds=0.0)
 
-        context_parts: list[str] = []
-        used = 0
-        # Increased limits for better accuracy, relying on GPU if available for speed
-        max_body_chars = 1600
-        max_total_context_chars = 4500
+        # For table/list queries, sort sources by document order
+        # so the LLM outputs items in sequential (not relevance) order.
+        if qtype in ("table", "compare"):
+            sources = sorted(sources, key=lambda c: (c.source_path, c.page_hint or "", c.chunk_index))
 
+        # Detect if sources come from multiple documents
+        unique_docs = set(c.source_path for c in sources)
+        is_multi_doc = len(unique_docs) > 1
+
+        # -- Build context for LLM --
+        context_parts: list[str] = []
+        used_sources: list[Chunk] = []
+        used = 0
+        budget_per_chunk = max_context_chars // max(len(sources), 1)
         for i, c in enumerate(sources, start=1):
-            # Avoid leaking full file paths into the prompt; keep minimal source hints.
-            header = f"[S{i}] ({c.page_hint or 'n/a'})"
-            body = c.text[:max_body_chars]
+            doc_name = Path(c.source_path).stem if c.source_path else ""
+            page_info = f" ({c.page_hint})" if c.page_hint else ""
+            header = f"[S{i} — {doc_name}{page_info}]" if is_multi_doc else f"[S{i}]"
+            body = c.text[: budget_per_chunk]
             part = f"{header}\n{body}\n\n"
             used += len(part)
             context_parts.append(part)
-            if used >= max_total_context_chars:
+            used_sources.append(c)
+            if used >= max_context_chars:
                 break
 
-        # Keep latency predictable: omit chat history from the prompt for now.
-        history_txt = ""
-
-        wants_summary = qtype == "summary"
-        # Keep prompts minimal for speed; rely on SYSTEM_PROMPT for strict policy.
+        # -- Style hint per question type --
         if qtype == "name":
-            style = "Return the name only."
+            style = "Return the full name only, nothing else."
         elif qtype == "place":
-            style = "Return the place/location only."
+            style = "Return the location/address only, nothing else."
         elif qtype == "skills":
-            style = "Return skills as a comma-separated list."
-        elif wants_summary:
-            style = "Write 2 lines: 'Summary:' and 'Highlights:'."
+            style = "Return a comma-separated list of the person's skills."
+        elif qtype == "compare":
+            if is_multi_doc:
+                style = (
+                    "Create a VERTICAL comparison markdown table. "
+                    "The FIRST column must be 'Attribute' (e.g. Name, Email, Education, Skills, Projects, Certifications, etc.). "
+                    "Each subsequent column should be one document/resume. "
+                    "Use the person's name or filename as the column header. "
+                    "Each row compares ONE attribute across all documents. "
+                    "Do NOT use a horizontal layout where each row is a full person. "
+                    "Include ALL attributes found. If an attribute is missing in one document, write '-'."
+                )
+            else:
+                style = (
+                    "Format the answer as a neat vertical markdown table with 'Attribute' and 'Value' columns. "
+                    "Each row should be one attribute. Include ALL details found."
+                )
+        elif qtype == "table":
+            if is_multi_doc:
+                style = (
+                    "Format the answer as a markdown table. "
+                    "Since data comes from multiple documents, use a VERTICAL layout: "
+                    "first column is 'Attribute', other columns are one per document. "
+                    "List rows in document order. Include ALL items found across ALL sources."
+                )
+            else:
+                style = (
+                    "Format the answer as a neat markdown table with appropriate column headers. "
+                    "List rows in the same order they appear in the SOURCES (do NOT reorder). "
+                    "Include ALL items found across ALL sources."
+                )
+        elif qtype == "summary":
+            style = "Write a 2-3 sentence summary followed by bullet-point highlights."
         else:
-            style = "Answer concisely."
+            style = "Answer in 1-3 sentences using only what is in the SOURCES."
 
         user_prompt = (
             f"SOURCES:\n{''.join(context_parts)}\n"
             f"QUESTION: {question}\n"
-            f"STYLE: {style}\n"
+            f"INSTRUCTION: {style}\n"
+            f"ANSWER:"
         )
 
-        # Allow more tokens for the answer.
-        # wants_summary might need more.
-        s = get_settings()
-        # Respect user-configured cap. Summaries tend to need more, but keep within the cap.
-        max_tokens = min(int(s.llm_max_tokens), 512)
-        if wants_summary:
-            max_tokens = max(max_tokens, 200)
+        # -- Determine max tokens based on question type --
+        max_tokens = int(base_max_tokens)
+        if qtype == "summary":
+            max_tokens = max(max_tokens, 400)
+        elif qtype in ("table", "compare"):
+            max_tokens = max(max_tokens, 800)
+        elif qtype == "skills":
+            max_tokens = max(min(max_tokens, 200), 120)
+        elif qtype in ("name", "place"):
+            max_tokens = min(max_tokens, 40)
         else:
-            max_tokens = max(max_tokens, 80)
-        
-        t0 = time.time()
-        text = self.llm.generate(system=SYSTEM_PROMPT, user=user_prompt, max_tokens=max_tokens).strip()
-        t1 = time.time()
-        duration = t1 - t0
+            max_tokens = max(min(max_tokens, 256), 80)
 
+        return user_prompt, max_tokens, used_sources, used
+
+    def _extract_usage_stats(self) -> tuple[int | None, int | None, int | None, float | None]:
         usage = getattr(self.llm, "last_usage", None)
-        prompt_tokens = int(usage.get("prompt_tokens")) if isinstance(usage, dict) and "prompt_tokens" in usage else None
-        completion_tokens = int(usage.get("completion_tokens")) if isinstance(usage, dict) and "completion_tokens" in usage else None
-        total_tokens = int(usage.get("total_tokens")) if isinstance(usage, dict) and "total_tokens" in usage else None
-        tok_per_sec = (float(completion_tokens) / duration) if (completion_tokens is not None and duration > 0) else None
+        prompt_tokens = int(usage["prompt_tokens"]) if isinstance(usage, dict) and "prompt_tokens" in usage else None
+        completion_tokens = int(usage["completion_tokens"]) if isinstance(usage, dict) and "completion_tokens" in usage else None
+        total_tokens = int(usage["total_tokens"]) if isinstance(usage, dict) and "total_tokens" in usage else None
+        tok_per_sec = usage.get("tok_per_sec") if isinstance(usage, dict) else None
+        return prompt_tokens, completion_tokens, total_tokens, tok_per_sec
 
-        gpu_layers = None
-        gpu_offload_supported = None
-        try:
-            gpu_layers = int(getattr(self.llm, "cfg").n_gpu_layers)
-        except Exception:
-            gpu_layers = None
-        try:
-            gpu_offload_supported = getattr(self.llm, "gpu_offload_supported", None)
-        except Exception:
-            gpu_offload_supported = None
+    def answer(self, *, question: str, chat_history: list[tuple[str, str]] | None = None) -> Answer:
+        prepared = self._prepare_query(question=question)
+        if isinstance(prepared, Answer):
+            return prepared
 
+        user_prompt, max_tokens, used_sources, used = prepared
+        assert self.llm is not None
+
+        t0 = time.time()
+        text = self.llm.generate(
+            system=SYSTEM_PROMPT,
+            user=user_prompt,
+            max_tokens=max_tokens,
+        ).strip()
+        duration = time.time() - t0
+
+        prompt_tokens, completion_tokens, total_tokens, tok_per_sec = self._extract_usage_stats()
         text = _normalize_answer_text(text, max_lines=15)
 
-        # Force exact fallback phrase for consistency.
         low = text.lower()
-        if any(k in low for k in ["cannot find", "can't find", "not found", "not contained", "not mentioned"]) and len(text) < 50:
-             text = NOT_MENTIONED
+        if any(k in low for k in ["cannot find", "can't find", "not found", "not contained", "not mentioned"]) and len(text) < 60:
+            text = NOT_MENTIONED
         refusal = text == NOT_MENTIONED
 
         return Answer(
             text=text,
-            citations=[],
+            citations=[] if refusal else used_sources,
             used_context_chars=used,
             refusal=refusal,
             duration_seconds=duration,
@@ -454,6 +488,82 @@ class RagEngine:
             llm_completion_tokens=completion_tokens,
             llm_total_tokens=total_tokens,
             llm_tokens_per_second=tok_per_sec,
-            llm_gpu_layers=gpu_layers,
-            llm_gpu_offload_supported=gpu_offload_supported,
+            ollama_model=self.llm.cfg.model if self.llm else None,
         )
+
+    def stream_answer(self, *, question: str) -> Iterator[dict]:
+        """Yield SSE-ready event dicts: 'meta', 'token', and 'done'."""
+        prepared = self._prepare_query(question=question)
+        if isinstance(prepared, Answer):
+            yield {
+                "type": "meta",
+                "fast_path": True,
+                "citations": [
+                    {
+                        "chunk_id": c.chunk_id,
+                        "source": Path(c.source_path).name if c.source_path else "",
+                        "page_hint": c.page_hint,
+                        "snippet": c.text[:240],
+                    }
+                    for c in prepared.citations
+                ],
+            }
+            if prepared.text:
+                yield {"type": "token", "content": prepared.text}
+            yield {
+                "type": "done",
+                "text": prepared.text,
+                "refusal": prepared.refusal,
+                "used_context_chars": prepared.used_context_chars,
+                "duration_seconds": prepared.duration_seconds or 0.0,
+                "tok_per_sec": None,
+                "prompt_tokens": None,
+                "completion_tokens": None,
+            }
+            return
+
+        user_prompt, max_tokens, used_sources, used = prepared
+        assert self.llm is not None
+
+        yield {
+            "type": "meta",
+            "fast_path": False,
+            "citations": [
+                {
+                    "chunk_id": c.chunk_id,
+                    "source": Path(c.source_path).name if c.source_path else "",
+                    "page_hint": c.page_hint,
+                    "snippet": c.text[:240],
+                }
+                for c in used_sources
+            ],
+        }
+
+        t0 = time.time()
+        parts: list[str] = []
+        for token in self.llm.stream_generate(
+            system=SYSTEM_PROMPT,
+            user=user_prompt,
+            max_tokens=max_tokens,
+        ):
+            parts.append(token)
+            yield {"type": "token", "content": token}
+
+        duration = time.time() - t0
+        full_text = _normalize_answer_text("".join(parts).strip(), max_lines=15)
+        low = full_text.lower()
+        if any(k in low for k in ["cannot find", "can't find", "not found", "not contained", "not mentioned"]) and len(full_text) < 60:
+            full_text = NOT_MENTIONED
+        refusal = full_text == NOT_MENTIONED
+        prompt_tokens, completion_tokens, _, tok_per_sec = self._extract_usage_stats()
+
+        yield {
+            "type": "done",
+            "text": full_text,
+            "refusal": refusal,
+            "used_context_chars": used,
+            "duration_seconds": round(duration, 3),
+            "tok_per_sec": tok_per_sec,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+        }

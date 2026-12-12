@@ -46,11 +46,33 @@ def load_text_from_file(path: Path) -> list[tuple[str, str | None]]:
 
 _ws_re = re.compile(r"\s+")
 
+# Common PDF icon/symbol artifacts that pypdf extracts as garbage text.
+# These appear before emails (envelope), phones (handset), links (globe), etc.
+_PDF_ICON_ARTIFACTS = re.compile(
+    r"(?:/envel(?:ope)?|/phone|/globe|/link|/at)\s*(?=[\w@.+\-])",
+    re.IGNORECASE,
+)
+# Unicode symbols that PDF fonts sometimes map to junk codepoints
+_PDF_JUNK_CHARS = re.compile(r"[\uf000-\uf0ff\ue000-\uf8ff]")
+
 
 def normalize_text(text: str) -> str:
     text = text.replace("\u00a0", " ")
-    text = _ws_re.sub(" ", text)
-    return text.strip()
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+
+    # Strip PDF icon artifacts that garble emails/phones
+    text = _PDF_ICON_ARTIFACTS.sub("", text)
+    text = _PDF_JUNK_CHARS.sub("", text)
+
+    # Preserve line boundaries so downstream extractors can use resume headers.
+    lines: list[str] = []
+    for line in text.split("\n"):
+        line = _ws_re.sub(" ", line).strip()
+        lines.append(line)
+
+    normalized = "\n".join(lines)
+    normalized = re.sub(r"\n{3,}", "\n\n", normalized)
+    return normalized.strip()
 
 
 def chunk_text(
@@ -72,6 +94,7 @@ def chunk_text(
     chunks: list[Chunk] = []
     start = 0
     n = len(text)
+    idx = 0
 
     while start < n:
         end = min(start + chunk_chars, n)
@@ -84,8 +107,10 @@ def chunk_text(
                 source_path=source_path,
                 page_hint=page_hint,
                 text=chunk_text_,
+                chunk_index=idx,
             )
         )
+        idx += 1
 
         if end == n:
             break
@@ -116,4 +141,6 @@ def ingest_paths(
                     chunk_overlap_chars=chunk_overlap_chars,
                 )
             )
+    # Filter out chunks with no real text content (avoids BM25 division-by-zero)
+    chunks = [c for c in chunks if c.text.strip()]
     return chunks
